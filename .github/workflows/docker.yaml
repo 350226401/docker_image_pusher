@@ -1,20 +1,20 @@
-name: Docker
+name: Docker Sync (skopeo)
 
 on:
   workflow_dispatch:
-    inputs:
-      image:
-        description: '只检查某个镜像名（不含 tag）；留空则检查 images.txt 全部'
-        required: false
-        default: ''
   push:
-    branches: [ main, dev ]
+    branches: [main,dev]
+
+concurrency:
+  group: docker-image-pusher
+  cancel-in-progress: false
 
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
   ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+  AUTHFILE: /tmp/skopeo-auth.json
 
 jobs:
   sync:
@@ -43,6 +43,7 @@ jobs:
 
       - name: Login to ACR
         run: |
+          AUTHFILE="${AUTHFILE:-/tmp/skopeo-auth.json}"
           printf %s "$ALIYUN_REGISTRY_PASSWORD" | skopeo login \
             --authfile "$AUTHFILE" \
             -u "$ALIYUN_REGISTRY_USER" \
@@ -51,6 +52,7 @@ jobs:
 
       - name: Sync images (no local layers)
         run: |
+          AUTHFILE="${AUTHFILE:-/tmp/skopeo-auth.json}"
           set -uo pipefail
           ok=0
           failed=0
