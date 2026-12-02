@@ -9,3 +9,4 @@ adoptopenjdk/openjdk11
 adoptopenjdk/openjdk11:jre
 amazoncorretto:17
 amazoncorretto:11
+amazoncorretto:21
