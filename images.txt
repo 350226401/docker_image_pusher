@@ -7,3 +7,5 @@
 gitlab/gitlab-runner
 gitlab/gitlab-runner:latest
 gitlab/gitlab-runner:alpine
+sonarsource/sonar-scanner-cli:11.2
+python:3.13-slim
