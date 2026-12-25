@@ -1,1 +1,198 @@
-docker-1.yaml
+name: Docker Sync (skopeo)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main,dev]
+
+concurrency:
+  group: docker-image-pusher
+  cancel-in-progress: false
+
+env:
+  ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
+  ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
+  ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
+  ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+  AUTHFILE: /tmp/skopeo-auth.json
+  DOCKER_CONFIG: /tmp/docker-config
+
+jobs:
+  sync:
+    name: Sync images to ACR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Preflight secrets
+        run: |
+          [ -n "$ALIYUN_REGISTRY" ] || { echo "::error::ALIYUN_REGISTRY is empty"; exit 1; }
+          [ -n "$ALIYUN_NAME_SPACE" ] || { echo "::error::ALIYUN_NAME_SPACE is empty"; exit 1; }
+          [ -n "$ALIYUN_REGISTRY_USER" ] || { echo "::error::ALIYUN_REGISTRY_USER is empty"; exit 1; }
+          [ -n "$ALIYUN_REGISTRY_PASSWORD" ] || { echo "::error::ALIYUN_REGISTRY_PASSWORD is empty"; exit 1; }
+          case "$ALIYUN_REGISTRY" in
+            http://*|https://*|*/) echo "::error::ALIYUN_REGISTRY must be a bare host, no scheme or trailing slash"; exit 1 ;;
+          esac
+          echo "secrets ok"
+
+      - name: Install skopeo and regctl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo jq
+          skopeo --version
+          curl -fsSL https://github.com/regclient/regclient/releases/latest/download/regctl-linux-amd64 -o /tmp/regctl
+          chmod +x /tmp/regctl
+          sudo mv /tmp/regctl /usr/local/bin/regctl
+          regctl version
+
+      - name: Login to ACR
+        run: |
+          AUTHFILE="${AUTHFILE:-/tmp/skopeo-auth.json}"
+          printf %s "$ALIYUN_REGISTRY_PASSWORD" | skopeo login \
+            --authfile "$AUTHFILE" \
+            -u "$ALIYUN_REGISTRY_USER" \
+            --password-stdin \
+            "$ALIYUN_REGISTRY"
+          # skopeo authfile 与 Docker config.json 格式兼容，regctl 默认读取 Docker 凭据
+          mkdir -p "$DOCKER_CONFIG"
+          cp "$AUTHFILE" "$DOCKER_CONFIG/config.json"
+
+      - name: Sync images (no local layers)
+        run: |
+          AUTHFILE="${AUTHFILE:-/tmp/skopeo-auth.json}"
+          DOCKER_CONFIG="${DOCKER_CONFIG:-/tmp/docker-config}"
+          set -uo pipefail
+          ok=0
+          failed=0
+
+          verify_in_acr() {
+            local dest="$1" digest
+            if digest=$(skopeo inspect --authfile "$AUTHFILE" "docker://$dest" 2>/dev/null | jq -r .Digest); then
+              echo "verified in ACR, digest: $digest"
+              return 0
+            fi
+            echo "::error::copy finished but image not readable in ACR: $dest"
+            return 1
+          }
+
+          # ACR 拒绝 OCI 1.1 attestation 的空配置 manifest:
+          # denied: unknown manifest class for application/vnd.oci.empty.v1+json
+          # 降级：探测源索引的真实平台，用 regctl 重建不含 attestation 的索引
+          sync_with_regctl() {
+            local src="$1" dest="$2" platform="$3"
+            local platforms=() args=() p raw
+
+            if [ -n "$platform" ]; then
+              platforms=("$platform")
+            else
+              raw=$(skopeo inspect --raw "docker://$src") || return 1
+              while IFS= read -r p; do
+                [ -n "$p" ] && platforms+=("$p")
+              done < <(printf '%s' "$raw" | jq -r '
+                if .manifests then
+                  .manifests[]
+                  | select(.platform.os? != "unknown" and .platform.os? != null and .platform.architecture? != null)
+                  | "\(.platform.os)/\(.platform.architecture)"
+                elif .os? and .architecture? then
+                  "\(.os)/\(.architecture)"
+                else empty end' | sort -u)
+              if [ "${#platforms[@]}" -eq 0 ]; then
+                echo "::error::could not detect platforms from $src"
+                return 1
+              fi
+            fi
+
+            echo "regctl fallback platforms: ${platforms[*]}"
+            if [ "${#platforms[@]}" -eq 1 ]; then
+              regctl image copy --platform "${platforms[0]}" "$src" "$dest"
+            else
+              args=()
+              for p in "${platforms[@]}"; do args+=(--platform "$p"); done
+              regctl index create "$dest" --ref "$src" "${args[@]}"
+            fi
+          }
+
+          # 与原脚本一致：检测同名镜像，冲突时加命名空间前缀
+          declare -A duplicate_images
+          declare -A temp_map
+          while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            image=$(echo "$line" | awk '{print $NF}')
+            image="${image%%@*}"
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            name_space="${name_space}_"
+            if [[ -n "${temp_map[$image_name]:-}" ]]; then
+              if [[ "${temp_map[$image_name]}" != "$name_space" ]]; then
+                duplicate_images[$image_name]="true"
+              fi
+            else
+              temp_map[$image_name]="$name_space"
+            fi
+          done < images.txt
+
+          while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+            src=$(echo "$line" | awk '{print $NF}')
+            src="${src%%@*}"
+            [[ "$src" == *:* ]] || src="$src:latest"
+
+            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
+            if [ -z "$platform" ]; then
+              platform_prefix=""
+              arch_args=(--all)
+            else
+              platform_prefix="${platform//\//_}_"
+              arch_args=(--multi-arch "$platform" --strip-removed-platforms --remove-signatures)
+            fi
+
+            image_name_tag=$(echo "$src" | awk -F'/' '{print $NF}')
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+            name_space=$(echo "$src" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            name_space_prefix=""
+            if [[ -n "${duplicate_images[$image_name]:-}" ]] && [[ -n "$name_space" ]]; then
+              name_space_prefix="${name_space}_"
+            fi
+
+            dest="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
+            echo "::group::Sync $src -> $dest"
+            log=$(mktemp)
+            copy_ok=0
+
+            if skopeo copy --retry-times 5 --retry-delay 10s \
+                 "${arch_args[@]}" \
+                 --dest-authfile "$AUTHFILE" \
+                 "docker://$src" "docker://$dest" >"$log" 2>&1; then
+              cat "$log"
+              copy_ok=1
+            elif grep -Eq 'unknown manifest class|unsupported media type' "$log"; then
+              cat "$log"
+              echo "::warning::ACR rejected OCI attestation manifest, retrying with regctl: $src -> $dest"
+              if sync_with_regctl "$src" "$dest" "$platform"; then
+                copy_ok=1
+              else
+                echo "::error::regctl fallback failed: $src -> $dest"
+              fi
+            else
+              cat "$log"
+              echo "::error::copy failed: $src -> $dest"
+            fi
+            rm -f "$log"
+
+            if [ "$copy_ok" -eq 1 ] && verify_in_acr "$dest"; then
+              ok=$((ok+1))
+            else
+              failed=$((failed+1))
+            fi
+            echo "::endgroup::"
+          done < images.txt
+
+          echo "================================================"
+          echo "Synced OK: $ok | Failed: $failed"
+          echo "================================================"
+          [ "$failed" -eq 0 ] || exit 1
