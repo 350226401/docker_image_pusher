@@ -15,6 +15,7 @@ env:
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
   AUTHFILE: /tmp/skopeo-auth.json
+  DOCKER_CONFIG: /tmp/docker-config
 
 jobs:
   sync:
@@ -35,11 +36,15 @@ jobs:
           esac
           echo "secrets ok"
 
-      - name: Install skopeo
+      - name: Install skopeo and regctl
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq skopeo jq
           skopeo --version
+          curl -fsSL https://github.com/regclient/regclient/releases/latest/download/regctl-linux-amd64 -o /tmp/regctl
+          chmod +x /tmp/regctl
+          sudo mv /tmp/regctl /usr/local/bin/regctl
+          regctl version
 
       - name: Login to ACR
         run: |
@@ -49,13 +54,64 @@ jobs:
             -u "$ALIYUN_REGISTRY_USER" \
             --password-stdin \
             "$ALIYUN_REGISTRY"
+          # skopeo authfile 与 Docker config.json 格式兼容，regctl 默认读取 Docker 凭据
+          mkdir -p "$DOCKER_CONFIG"
+          cp "$AUTHFILE" "$DOCKER_CONFIG/config.json"
 
       - name: Sync images (no local layers)
         run: |
           AUTHFILE="${AUTHFILE:-/tmp/skopeo-auth.json}"
+          DOCKER_CONFIG="${DOCKER_CONFIG:-/tmp/docker-config}"
           set -uo pipefail
           ok=0
           failed=0
+
+          verify_in_acr() {
+            local dest="$1" digest
+            if digest=$(skopeo inspect --authfile "$AUTHFILE" "docker://$dest" 2>/dev/null | jq -r .Digest); then
+              echo "verified in ACR, digest: $digest"
+              return 0
+            fi
+            echo "::error::copy finished but image not readable in ACR: $dest"
+            return 1
+          }
+
+          # ACR 拒绝 OCI 1.1 attestation 的空配置 manifest:
+          # denied: unknown manifest class for application/vnd.oci.empty.v1+json
+          # 降级：探测源索引的真实平台，用 regctl 重建不含 attestation 的索引
+          sync_with_regctl() {
+            local src="$1" dest="$2" platform="$3"
+            local platforms=() args=() p raw
+
+            if [ -n "$platform" ]; then
+              platforms=("$platform")
+            else
+              raw=$(skopeo inspect --raw "docker://$src") || return 1
+              while IFS= read -r p; do
+                [ -n "$p" ] && platforms+=("$p")
+              done < <(printf '%s' "$raw" | jq -r '
+                if .manifests then
+                  .manifests[]
+                  | select(.platform.os? != "unknown" and .platform.os? != null and .platform.architecture? != null)
+                  | "\(.platform.os)/\(.platform.architecture)"
+                elif .os? and .architecture? then
+                  "\(.os)/\(.architecture)"
+                else empty end' | sort -u)
+              if [ "${#platforms[@]}" -eq 0 ]; then
+                echo "::error::could not detect platforms from $src"
+                return 1
+              fi
+            fi
+
+            echo "regctl fallback platforms: ${platforms[*]}"
+            if [ "${#platforms[@]}" -eq 1 ]; then
+              regctl image copy --platform "${platforms[0]}" "$src" "$dest"
+            else
+              args=()
+              for p in "${platforms[@]}"; do args+=(--platform "$p"); done
+              regctl index create "$dest" --ref "$src" "${args[@]}"
+            fi
+          }
 
           # 与原脚本一致：检测同名镜像，冲突时加命名空间前缀
           declare -A duplicate_images
@@ -105,21 +161,32 @@ jobs:
 
             dest="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
             echo "::group::Sync $src -> $dest"
+            log=$(mktemp)
+            copy_ok=0
 
             if skopeo copy --retry-times 5 --retry-delay 10s \
                  "${arch_args[@]}" \
                  --dest-authfile "$AUTHFILE" \
-                 "docker://$src" "docker://$dest"; then
-              # 强制校验：目标仓库里确实能读到这个镜像，避免"日志成功但仓库为空"
-              if digest=$(skopeo inspect --authfile "$AUTHFILE" "docker://$dest" 2>/dev/null | jq -r .Digest); then
-                echo "verified in ACR, digest: $digest"
-                ok=$((ok+1))
+                 "docker://$src" "docker://$dest" >"$log" 2>&1; then
+              cat "$log"
+              copy_ok=1
+            elif grep -Eq 'unknown manifest class|unsupported media type' "$log"; then
+              cat "$log"
+              echo "::warning::ACR rejected OCI attestation manifest, retrying with regctl: $src -> $dest"
+              if sync_with_regctl "$src" "$dest" "$platform"; then
+                copy_ok=1
               else
-                echo "::error::copy finished but image not readable in ACR: $dest"
-                failed=$((failed+1))
+                echo "::error::regctl fallback failed: $src -> $dest"
               fi
             else
+              cat "$log"
               echo "::error::copy failed: $src -> $dest"
+            fi
+            rm -f "$log"
+
+            if [ "$copy_ok" -eq 1 ] && verify_in_acr "$dest"; then
+              ok=$((ok+1))
+            else
               failed=$((failed+1))
             fi
             echo "::endgroup::"
