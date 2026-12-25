@@ -5,7 +5,6 @@
 #支持指定架构
 #--platform=linux/arm64 xiaoyaliu/alist
 gitlab/gitlab-runner
-gitlab/gitlab-runner:latest
 gitlab/gitlab-runner:alpine
-sonarsource/sonar-scanner-cli:11.2
-python:3.13-slim
+sonarsource/sonar-scanner-cli
+python
