@@ -7,4 +7,3 @@
 gitlab/gitlab-runner
 gitlab/gitlab-runner:alpine
 sonarsource/sonar-scanner-cli
-python
