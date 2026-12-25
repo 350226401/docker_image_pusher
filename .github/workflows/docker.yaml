@@ -105,11 +105,11 @@ jobs:
 
             echo "regctl fallback platforms: ${platforms[*]}"
             if [ "${#platforms[@]}" -eq 1 ]; then
-              regctl image copy --platform "${platforms[0]}" "$src" "$dest"
+              regctl -v info image copy --platform "${platforms[0]}" "$src" "$dest"
             else
               args=()
               for p in "${platforms[@]}"; do args+=(--platform "$p"); done
-              regctl index create "$dest" --ref "$src" "${args[@]}"
+              regctl -v info index create "$dest" --ref "$src" "${args[@]}"
             fi
           }
 
